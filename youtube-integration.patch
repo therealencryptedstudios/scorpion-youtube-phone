@@ -1,0 +1,120 @@
+--- a/crates/scorpion-gpu/src/lib.rs
++++ b/crates/scorpion-gpu/src/lib.rs
+@@ -73,4 +73,6 @@
+ pub mod device;
+ mod draw;
++mod phone_media;
++pub use phone_media::filter_phone_pad;
+ mod perf_flags;
+ pub mod dxgi;
+--- a/crates/scorpion-gpu/src/draw.rs
++++ b/crates/scorpion-gpu/src/draw.rs
+@@ -2602,4 +2602,7 @@
+             return;
+         }
++        if self.target_handles != handles {
++            self.flush_phone_media(list);
++        }
+         self.target_handles.clear();
+         self.target_handles.extend_from_slice(handles);
+@@ -2621,4 +2624,8 @@
+         }
+         self.targets_viewed(list);
++    }
++
++    pub(crate) fn flush_phone_media(&self, list: &HostList) {
++        crate::phone_media::copy_to_screen(list, &self.target_views);
+     }
+ 
+--- a/crates/scorpion-gpu/src/list.rs
++++ b/crates/scorpion-gpu/src/list.rs
+@@ -896,5 +896,11 @@
+ extern "system" fn close(this: This) -> HRESULT {
+     let _zone = scorpion_tracy::zone!("list: close");
+-    if let Some(host) = host_list(this) {
++    if crate::phone_media::configured() {
++        with_state(this, |host, state| {
++            state.flush_phone_media(host);
++            crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
++            host.close();
++        });
++    } else if let Some(host) = host_list(this) {
+         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+         host.close();
+--- a/crates/scorpion-gpu/src/host.rs
++++ b/crates/scorpion-gpu/src/host.rs
+@@ -3770,4 +3770,5 @@
+     /// feature it evaluated (`crate::dlss`).
+     held: Vec<Box<dyn std::any::Any + Send>>,
++    phone_samples: Vec<crate::phone_media::Sample>,
+     /// Buffer ranges refreshed since the last title copy (host copy,
+     /// address, bytes): refreshing them again would find the same bytes.
+@@ -3846,4 +3847,5 @@
+             copies_held,
+             held,
++            phone_samples,
+             refreshed,
+             textures,
+@@ -3873,4 +3875,5 @@
+         copies_held.reuse();
+         held.reuse();
++        phone_samples.reuse();
+         refreshed.reuse();
+         textures.reuse();
+@@ -6096,4 +6099,7 @@
+ /// were made (the exposure metering's two small float targets, every frame).
+ fn read_backs(list: &HostList) {
++    for sample in std::mem::take(&mut list.deferred().phone_samples) {
++        sample.land();
++    }
+     // Diagnostics: the constants the list read in the heap view, against
+     // what they held at its submission.
+@@ -11501,4 +11507,8 @@
+     /// Keeps `thing` until the list is reset (after it has run, or without
+     /// running).
++    pub(crate) fn defer_phone_sample(&self, sample: crate::phone_media::Sample) {
++        self.deferred().phone_samples.push(sample);
++    }
++
+     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
+         self.deferred().held.push(thing);
+--- a/crates/scorpion-hle/src/modules/gameinput.rs
++++ b/crates/scorpion-hle/src/modules/gameinput.rs
+@@ -1020,9 +1020,14 @@
+         // table's keys until a host pad has pressed something (with a pad
+         // in the user's hands the keyboard is a keyboard).
+-        let typed = match mnk::sample(&keys) {
++        let mut typed = match mnk::sample(&keys) {
+             Some(pad) => pad,
+             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
+             None => fallback(&keys),
+         };
++        let primary = pads.iter().position(Option::is_some);
++        let input = primary.map_or(typed, |slot| with_keys(pads[slot].unwrap(), &typed));
++        let (buttons, capture_stick) = scorpion_gpu::filter_phone_pad(input.buttons, input.left_x, input.left_y);
++        let consumed = input.buttons ^ buttons;
++        typed.buttons &= !consumed;
+         for (slot, pad) in pads.into_iter().enumerate() {
+             // The keyboard also presses every connected pad: hosts list
+@@ -1031,6 +1036,20 @@
+             // stand-in is gone, so a title waiting on "its" pad (at its
+             // start screen) never heard the keyboard.
+-            let pad = pad.map(|p| with_keys(p, &typed));
++            let pad = pad.map(|p| {
++                let mut pad = with_keys(p, &typed);
++                if Some(slot) == primary {
++                    pad.buttons &= !consumed;
++                    if capture_stick {
++                        pad.left_x = 0.0;
++                        pad.left_y = 0.0;
++                    }
++                }
++                pad
++            });
+             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
++        }
++        if capture_stick {
++            typed.left_x = 0.0;
++            typed.left_y = 0.0;
+         }
+         let fallback = (!any_pad).then_some(Value::Pad(typed));
